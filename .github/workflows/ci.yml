@@ -1,0 +1,119 @@
+name: Ruby on Rails CI
+
+on:
+  push:
+    branches: [ main, develop ]
+  pull_request:
+    branches: [ main, develop ]
+
+env:
+  RUBY_VERSION: 3.2.0
+  POSTGRES_USER: postgres
+  POSTGRES_PASSWORD: password
+  POSTGRES_DB: myapp_test
+  DATABASE_HOST: localhost
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:15
+        env:
+          POSTGRES_USER: ${{ env.POSTGRES_USER }}
+          POSTGRES_PASSWORD: ${{ env.POSTGRES_PASSWORD }}
+          POSTGRES_DB: ${{ env.POSTGRES_DB }}
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Ruby
+        uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: ${{ env.RUBY_VERSION }}
+          bundler-cache: true
+
+      - name: Install dependencies
+        run: |
+          bundle install --jobs 4 --retry 3
+
+      - name: Setup Database
+        env:
+          RAILS_ENV: test
+          DATABASE_HOST: ${{ env.DATABASE_HOST }}
+          DATABASE_USER: ${{ env.POSTGRES_USER }}
+          DATABASE_PASSWORD: ${{ env.POSTGRES_PASSWORD }}
+        run: |
+          bundle exec rails db:create
+          bundle exec rails db:schema:load
+
+      - name: Run tests
+        env:
+          RAILS_ENV: test
+          DATABASE_HOST: ${{ env.DATABASE_HOST }}
+          DATABASE_USER: ${{ env.POSTGRES_USER }}
+          DATABASE_PASSWORD: ${{ env.POSTGRES_PASSWORD }}
+          CI: true
+        run: |
+          bundle exec rspec --format documentation --format json --out rspec-results.json
+
+      - name: Upload coverage reports
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: coverage-report
+          path: coverage/
+
+      - name: Upload test results
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: test-results
+          path: rspec-results.json
+
+      - name: Generate coverage summary
+        if: always()
+        run: |
+          if [ -f coverage/.resultset.json ]; then
+            echo "## Test Coverage Summary" >> $GITHUB_STEP_SUMMARY
+            echo "" >> $GITHUB_STEP_SUMMARY
+            ruby -rjson -e '
+              data = JSON.parse(File.read("coverage/.resultset.json"))
+              coverage = data["RSpec"]["coverage"]
+              total_lines = 0
+              covered_lines = 0
+              coverage.each do |file, lines|
+                next if file.include?("spec/")
+                lines.each do |count|
+                  if count.is_a?(Integer)
+                    total_lines += 1
+                    covered_lines += 1 if count > 0
+                  end
+                end
+              end
+              percentage = total_lines > 0 ? (covered_lines.to_f / total_lines * 100).round(2) : 0
+              puts "**Coverage:** #{percentage}% (#{covered_lines}/#{total_lines} lines)"
+            ' >> $GITHUB_STEP_SUMMARY
+          fi
+
+      - name: Check coverage threshold
+        run: |
+          if [ -f coverage/.last_run.json ]; then
+            COVERAGE=$(ruby -rjson -e 'puts JSON.parse(File.read("coverage/.last_run.json"))["result"]["line"].round(2)')
+            echo "Coverage: $COVERAGE%"
+            if (( $(echo "$COVERAGE < 80" | bc -l) )); then
+              echo "❌ Coverage is below 80% threshold"
+              exit 1
+            else
+              echo "✅ Coverage meets 80% threshold"
+            fi
+          fi
